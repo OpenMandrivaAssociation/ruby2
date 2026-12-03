@@ -177,6 +177,9 @@ rm -rf ext/fiddle/libffi*
 
 %build
 autoreconf -fi
+# Clang 16+ treats an empty parameter list as (void). Ruby 2.7's ANYARGS
+# callbacks and the generated parser still use the C99 meaning.
+export CFLAGS="%{optflags} -std=gnu11 -Wno-error=incompatible-function-pointer-types"
 %configure \
 	--enable-shared \
 	--enable-rubygems \
