@@ -1,7 +1,181 @@
-diff -up ruby-2.7.4/ext/openssl/ossl_pkey_rsa.c.omv~ ruby-2.7.4/ext/openssl/ossl_pkey_rsa.c
---- ruby-2.7.4/ext/openssl/ossl_pkey_rsa.c.omv~	2021-09-11 02:54:42.145240057 +0200
-+++ ruby-2.7.4/ext/openssl/ossl_pkey_rsa.c	2021-09-11 02:54:52.066213379 +0200
-@@ -939,7 +939,6 @@ Init_ossl_rsa(void)
+--- ruby-2.7.6/ext/openssl/extconf.rb
++++ ruby-2.7.6/ext/openssl/extconf.rb
+@@ -103,12 +103,11 @@
+   checking_for("LibreSSL version >= 2.5.0") {
+     try_static_assert("LIBRESSL_VERSION_NUMBER >= 0x20500000L", "openssl/opensslv.h") }
+ else
+-  checking_for("OpenSSL version >= 1.0.1 and < 3.0.0") {
+-    try_static_assert("OPENSSL_VERSION_NUMBER >= 0x10001000L", "openssl/opensslv.h") &&
+-    !try_static_assert("OPENSSL_VERSION_MAJOR >= 3", "openssl/opensslv.h") }
++  checking_for("OpenSSL version >= 1.0.1") {
++    try_static_assert("OPENSSL_VERSION_NUMBER >= 0x10001000L", "openssl/opensslv.h") }
+ end
+ unless version_ok
+-  raise "OpenSSL >= 1.0.1, < 3.0.0 or LibreSSL >= 2.5.0 is required"
++  raise "OpenSSL >= 1.0.1 or LibreSSL >= 2.5.0 is required"
+ end
+ 
+ # Prevent wincrypt.h from being included, which defines conflicting macro with openssl/x509.h
+--- ruby-2.7.6/ext/openssl/ossl_asn1.c
++++ ruby-2.7.6/ext/openssl/ossl_asn1.c
+@@ -25,9 +25,9 @@
+ 
+     memset(&tm, 0, sizeof(struct tm));
+ 
+-    switch (time->type) {
++    switch (ASN1_STRING_type(time)) {
+     case V_ASN1_UTCTIME:
+-	count = sscanf((const char *)time->data, "%2d%2d%2d%2d%2d%2dZ",
++	count = sscanf((const char *)ASN1_STRING_get0_data(time), "%2d%2d%2d%2d%2d%2dZ",
+ 		&tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+ 		&tm.tm_sec);
+ 
+@@ -35,7 +35,7 @@
+ 	    tm.tm_sec = 0;
+ 	} else if (count != 6) {
+ 	    ossl_raise(rb_eTypeError, "bad UTCTIME format: \"%s\"",
+-		    time->data);
++		    ASN1_STRING_get0_data(time));
+ 	}
+ 	if (tm.tm_year < 69) {
+ 	    tm.tm_year += 2000;
+@@ -44,7 +44,7 @@
+ 	}
+ 	break;
+     case V_ASN1_GENERALIZEDTIME:
+-	count = sscanf((const char *)time->data, "%4d%2d%2d%2d%2d%2dZ",
++	count = sscanf((const char *)ASN1_STRING_get0_data(time), "%4d%2d%2d%2d%2d%2dZ",
+ 		&tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour, &tm.tm_min,
+ 		&tm.tm_sec);
+ 	if (count == 5) {
+@@ -52,7 +52,7 @@
+ 	}
+ 	else if (count != 6) {
+ 		ossl_raise(rb_eTypeError, "bad GENERALIZEDTIME format: \"%s\"",
+-			time->data);
++			ASN1_STRING_get0_data(time));
+ 	}
+ 	break;
+     default:
+@@ -91,7 +91,7 @@
+ VALUE
+ asn1str_to_str(const ASN1_STRING *str)
+ {
+-    return rb_str_new((const char *)str->data, str->length);
++    return rb_str_new((const char *)ASN1_STRING_get0_data(str), ASN1_STRING_length(str));
+ }
+ 
+ /*
+@@ -106,7 +106,7 @@
+     if (!ai) {
+ 	ossl_raise(rb_eTypeError, "ASN1_INTEGER is NULL!");
+     }
+-    if (ai->type == V_ASN1_ENUMERATED)
++    if (ASN1_STRING_type(ai) == V_ASN1_ENUMERATED)
+ 	/* const_cast: workaround for old OpenSSL */
+ 	bn = ASN1_ENUMERATED_to_BN((ASN1_ENUMERATED *)ai, NULL);
+     else
+@@ -208,9 +208,9 @@
+     StringValue(obj);
+     if(!(bstr = ASN1_BIT_STRING_new()))
+ 	ossl_raise(eASN1Error, NULL);
+-    ASN1_BIT_STRING_set(bstr, (unsigned char *)RSTRING_PTR(obj), RSTRING_LENINT(obj));
+-    bstr->flags &= ~(ASN1_STRING_FLAG_BITS_LEFT|0x07); /* clear */
+-    bstr->flags |= ASN1_STRING_FLAG_BITS_LEFT | unused_bits;
++    if (!ASN1_BIT_STRING_set1(bstr, (const uint8_t *)RSTRING_PTR(obj),
++			      (size_t)RSTRING_LENINT(obj), (int)unused_bits))
++	ossl_raise(eASN1Error, "ASN1_BIT_STRING_set1");
+ 
+     return bstr;
+ }
+@@ -344,11 +344,15 @@
+     p = der;
+     if(!(bstr = d2i_ASN1_BIT_STRING(NULL, &p, length)))
+ 	ossl_raise(eASN1Error, NULL);
+-    len = bstr->length;
+-    *unused_bits = 0;
+-    if(bstr->flags & ASN1_STRING_FLAG_BITS_LEFT)
+-	*unused_bits = bstr->flags & 0x07;
+-    ret = rb_str_new((const char *)bstr->data, len);
++    {
++	size_t blen = 0;
++	int unused = 0;
++	if (!ASN1_BIT_STRING_get_length(bstr, &blen, &unused))
++	    ossl_raise(eASN1Error, "ASN1_BIT_STRING_get_length");
++	len = (long)blen;
++	*unused_bits = unused;
++    }
++    ret = rb_str_new((const char *)ASN1_STRING_get0_data(bstr), len);
+     ASN1_BIT_STRING_free(bstr);
+ 
+     return ret;
+--- ruby-2.7.6/ext/openssl/ossl_ns_spki.c
++++ ruby-2.7.6/ext/openssl/ossl_ns_spki.c
+@@ -230,13 +230,13 @@
+     NETSCAPE_SPKI *spki;
+ 
+     GetSPKI(self, spki);
+-    if (spki->spkac->challenge->length <= 0) {
++    if (ASN1_STRING_length(spki->spkac->challenge) <= 0) {
+ 	OSSL_Debug("Challenge.length <= 0?");
+ 	return rb_str_new(0, 0);
+     }
+ 
+-    return rb_str_new((const char *)spki->spkac->challenge->data,
+-		      spki->spkac->challenge->length);
++    return rb_str_new((const char *)ASN1_STRING_get0_data(spki->spkac->challenge),
++		      ASN1_STRING_length(spki->spkac->challenge));
+ }
+ 
+ /*
+--- ruby-2.7.6/ext/openssl/ossl_ocsp.c
++++ ruby-2.7.6/ext/openssl/ossl_ocsp.c
+@@ -1611,8 +1611,9 @@
+     GetOCSPCertId(self, id);
+     OCSP_id_get0_info(&name_hash, NULL, NULL, NULL, id);
+ 
+-    ret = rb_str_new(NULL, name_hash->length * 2);
+-    ossl_bin2hex(name_hash->data, RSTRING_PTR(ret), name_hash->length);
++    ret = rb_str_new(NULL, ASN1_STRING_length(name_hash) * 2);
++    ossl_bin2hex((unsigned char *)ASN1_STRING_get0_data(name_hash),
++		 RSTRING_PTR(ret), ASN1_STRING_length(name_hash));
+ 
+     return ret;
+ }
+@@ -1634,8 +1635,9 @@
+     GetOCSPCertId(self, id);
+     OCSP_id_get0_info(NULL, NULL, &key_hash, NULL, id);
+ 
+-    ret = rb_str_new(NULL, key_hash->length * 2);
+-    ossl_bin2hex(key_hash->data, RSTRING_PTR(ret), key_hash->length);
++    ret = rb_str_new(NULL, ASN1_STRING_length(key_hash) * 2);
++    ossl_bin2hex((unsigned char *)ASN1_STRING_get0_data(key_hash),
++		 RSTRING_PTR(ret), ASN1_STRING_length(key_hash));
+ 
+     return ret;
+ }
+--- ruby-2.7.6/ext/openssl/ossl_pkey_dsa.c
++++ ruby-2.7.6/ext/openssl/ossl_pkey_dsa.c
+@@ -382,14 +382,14 @@
+ ossl_dsa_to_der(VALUE self)
+ {
+     DSA *dsa;
+-    int (*i2d_func)(DSA *, unsigned char **);
++    int (*i2d_func)(const DSA *, unsigned char **);
+     unsigned char *p;
+     long len;
+     VALUE str;
+ 
+     GetDSA(self, dsa);
+     if(DSA_HAS_PRIVATE(dsa))
+-	i2d_func = (int (*)(DSA *,unsigned char **))i2d_DSAPrivateKey;
++	i2d_func = (int (*)(const DSA *,unsigned char **))i2d_DSAPrivateKey;
+     else
+ 	i2d_func = i2d_DSA_PUBKEY;
+     if((len = i2d_func(dsa, NULL)) <= 0)
+--- ruby-2.7.6/ext/openssl/ossl_pkey_rsa.c
++++ ruby-2.7.6/ext/openssl/ossl_pkey_rsa.c
+@@ -939,7 +939,6 @@
      rb_define_method(cRSA, "params", ossl_rsa_get_params, 0);
  
      DefRSAConst(PKCS1_PADDING);
@@ -9,22 +183,14 @@ diff -up ruby-2.7.4/ext/openssl/ossl_pkey_rsa.c.omv~ ruby-2.7.4/ext/openssl/ossl
      DefRSAConst(NO_PADDING);
      DefRSAConst(PKCS1_OAEP_PADDING);
  
-diff -up ruby-2.7.6/ext/openssl/extconf.rb.omv~ ruby-2.7.6/ext/openssl/extconf.rb
---- ruby-2.7.6/ext/openssl/extconf.rb.omv~	2022-07-16 16:42:57.730338461 +0200
-+++ ruby-2.7.6/ext/openssl/extconf.rb	2022-07-16 16:43:27.904526044 +0200
-@@ -103,12 +103,12 @@ version_ok = if have_macro("LIBRESSL_VER
-   checking_for("LibreSSL version >= 2.5.0") {
-     try_static_assert("LIBRESSL_VERSION_NUMBER >= 0x20500000L", "openssl/opensslv.h") }
- else
--  checking_for("OpenSSL version >= 1.0.1 and < 3.0.0") {
-+  checking_for("OpenSSL version >= 1.0.1 and < 4.0.0") {
-     try_static_assert("OPENSSL_VERSION_NUMBER >= 0x10001000L", "openssl/opensslv.h") &&
--    !try_static_assert("OPENSSL_VERSION_MAJOR >= 3", "openssl/opensslv.h") }
-+    !try_static_assert("OPENSSL_VERSION_MAJOR >= 4", "openssl/opensslv.h") }
- end
- unless version_ok
--  raise "OpenSSL >= 1.0.1, < 3.0.0 or LibreSSL >= 2.5.0 is required"
-+  raise "OpenSSL >= 1.0.1, < 4.0.0 or LibreSSL >= 2.5.0 is required"
- end
- 
- # Prevent wincrypt.h from being included, which defines conflicting macro with openssl/x509.h
+--- ruby-2.7.6/ext/openssl/ossl_x509name.c
++++ ruby-2.7.6/ext/openssl/ossl_x509name.c
+@@ -368,7 +368,7 @@
+ 	    vname = rb_str_new2(short_name); /*do not free*/
+ 	}
+ 	value = X509_NAME_ENTRY_get_data(entry);
+-	ary = rb_ary_new3(3, vname, asn1str_to_str(value), INT2NUM(value->type));
++	ary = rb_ary_new3(3, vname, asn1str_to_str(value), INT2NUM(ASN1_STRING_type(value)));
+ 	rb_ary_push(ret, ary);
+     }
+     return ret;
